@@ -1,0 +1,3 @@
+[submodule "libsrc/DFRobot_HumanDetection"]
+	path = libsrc/DFRobot_HumanDetection
+	url = https://github.com/DFRobot/DFRobot_HumanDetection.git

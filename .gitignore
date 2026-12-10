@@ -1,0 +1,12 @@
+# Compilados y entornos
+build/
+firmware/*/build/
+.venv/
+**/.venv/
+__pycache__/
+# Registros locales
+logs/
+# macOS
+.DS_Store
+# Copias de seguridad
+*.bak-*
