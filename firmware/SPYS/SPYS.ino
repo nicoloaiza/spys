@@ -1,8 +1,13 @@
 // SPYS — sensor de presencia y sueño: XIAO ESP32-S3 + DFRobot C1001 (60 GHz, modo sueño) como accesorio Matter para HomeKit.
 //
-// Expone dos sensores de ocupación:
-//   - endpoint "Habitación": hay alguien y está despierto  -> encender luces
-//   - endpoint "Dormido":    hay alguien dormido (estable) -> escena "Dormir"
+// Expone en HomeKit:
+//   - "Habitación" (ocupación): hay alguien y está despierto  -> encender luces
+//   - "Dormido"    (ocupación): hay alguien dormido (estable) -> escena "Dormir"
+//   - "En la cama" (ocupación): alguien acostado (dato del radar o zona de la cama)
+//   - "Caída"      (contacto):  se "abre" cuando el radar detecta una caída (de día, en modo caídas)
+//
+// Modos del radar: de día (fuera del horario nocturno) modo CAÍDAS; de noche modo SUEÑO (pulso, respiración,
+// sueño, posición). Al terminar la noche escribe un resumen (SleepNight.h). Webhooks configurables (Webhooks.h).
 //
 // Además, si detecta que estás dormido dentro del horario configurado, apaga el TV Samsung de la habitación
 // por la red (ver SamsungTv.h). Las luces se apagan desde una automatización de HomeKit con el sensor "Dormido".
@@ -32,6 +37,8 @@
 #include "Config.h"
 #include "EventLog.h"
 #include "RadarLink.h"
+#include "SleepNight.h"
+#include "Webhooks.h"
 #include "WebPage.h"
 
 static const char *FW_VERSION = __DATE__ " " __TIME__;
@@ -49,12 +56,18 @@ static const uint32_t STILL_MAX_MS = 3UL * 3600000;  // si el radar no te ve en 
 static const uint32_t QUIET_SLEEP_MS = 10UL * 60000; // de noche, 10 min sin moverse = dormido
 static const uint8_t WAKE_ACTIVE_SECS = 20;          // dormido -> despierto: 20 s con movimiento en el último minuto
 static const char *TIMEZONE = "<-05>5";           // Bogotá / Lima, UTC-5 sin horario de verano
+static const uint32_t BED_DEBOUNCE_MS = 20000;       // acostarse/levantarse: 20 s estable
+static const uint32_t POS_FRESH_MS = 10000;          // una posición vale 10 s
+static const uint32_t BED_MARK_MS = 20000;           // duración de "marcar la cama"
+static const uint8_t MODE_FALL = 1, MODE_SLEEP = 2;
 
 // ---- Objetos ----
 DFRobot_HumanDetection radar(&Serial1);  // solo para arrancar el radar y ponerlo en modo sueño
 RadarLink radarLink;                          // lectura de avisos sin bloquear
 MatterOccupancySensor roomSensor;   // "Habitación"
 MatterOccupancySensor sleepSensor;  // "Dormido"
+MatterOccupancySensor bedSensor;    // "En la cama"
+MatterContactSensor fallSensor;     // "Caída" (cerrado = normal, abierto = caída)
 MatterButton button;
 SamsungTv tvRecamara("TV Recamara", "recamara_spys");  // clave NVS del token (el de "XiaoPresencia" no vale para SPYS)
 WebServer web(80);
@@ -63,6 +76,12 @@ Config cfg;
 enum State { EMPTY, AWAKE, ASLEEP };
 static volatile State state = EMPTY;
 static volatile bool radarOk = false;
+static volatile uint8_t radarMode = 0;          // MODE_FALL / MODE_SLEEP (0 = aún sin configurar)
+static volatile bool radarSwitching = false;    // cambiando de modo (~25 s sin datos)
+static volatile bool radarReconfig = false;     // ajustes de caídas cambiados: volver a aplicarlos
+static volatile bool bedMarkRequested = false;  // web: "marcar la cama"
+static volatile bool inBedNow = false, inZoneNow = false;
+static SleepNight night;
 
 // Simulación desde la web: mientras dure, el radar no cambia el estado.
 static volatile uint32_t simUntil = 0;     // millis() en que termina; 0 = sin simulación
@@ -86,11 +105,20 @@ static void publish(State prev, State s, const char *why) {
   logf("[estado] %s%s", stateName(s), why);
 
   String ev;
-  if (s == AWAKE) ev = prev == ASLEEP ? "Se despertó" : "Entró en la habitación";
-  else if (s == ASLEEP) ev = "Se durmió";
-  else ev = prev == ASLEEP ? "Salió de la habitación (estaba dormido)" : "Salió de la habitación";
+  const char *hook;
+  if (s == AWAKE) {
+    ev = prev == ASLEEP ? "Se despertó" : "Entró en la habitación";
+    hook = prev == ASLEEP ? "despertar" : "entrar";
+  } else if (s == ASLEEP) {
+    ev = "Se durmió";
+    hook = "dormir";
+  } else {
+    ev = prev == ASLEEP ? "Salió de la habitación (estaba dormido)" : "Salió de la habitación";
+    hook = "salir";
+  }
   if (*why) ev += " (simulado)";
   eventAdd("hab", ev);
+  hookFire(hook, ev);
 }
 
 // Texto del resultado de apagar el TV para el historial de eventos
@@ -147,6 +175,51 @@ static int detectRadarPins() {
   return -1;
 }
 
+// Pone el radar en el modo pedido (con la librería: bloquea ~25 s) y activa sus funciones.
+// Tras cambiar de modo hay que reiniciar el módulo (como en el ejemplo oficial) o no informa bien.
+static bool applyRadarMode(uint8_t mode) {
+  radarSwitching = true;
+  const char *name = mode == MODE_SLEEP ? "sueño" : "caídas";
+  logf("[radar] cambiando a modo %s (unos 25 s sin datos)...", name);
+  bool ok = radar.configWorkMode(mode == MODE_SLEEP ? radar.eSleepMode : radar.eFallingMode) == 0;
+  if (!ok) logf("[radar] no confirmó el cambio de modo.");
+  if (radar.sensorRet() != 0) logf("[radar] el reinicio del módulo no respondió.");
+  uint8_t got = radar.getWorkMode();
+  ok = got == mode;
+  // Funciones del modo (activarlas por si estaban apagadas)
+  radarLink.send1(0x80, 0x00, 1);  // presencia
+  delay(200);
+  if (mode == MODE_SLEEP) {
+    radarLink.send1(0x81, 0x00, 1);  // respiración
+    delay(200);
+    radarLink.send1(0x85, 0x00, 1);  // pulso
+    delay(200);
+    radarLink.send1(0x84, 0x00, 1);  // seguimiento del sueño
+    delay(200);
+  } else {
+    radar.dmInstallHeight(cfg.installHeight);
+    radar.dmFallConfig(radar.eFallSensitivityC, cfg.fallSens);
+    radarLink.send1(0x83, 0x00, 1);  // detección de caídas
+    delay(200);
+  }
+  while (Serial1.available()) Serial1.read();  // descartar respuestas a medias
+  radarLink.clearModeData();
+  radarMode = got == MODE_FALL || got == MODE_SLEEP ? got : mode;
+  radarSwitching = false;
+  logf("[radar] modo de trabajo: %u (%s)%s", got, got == MODE_SLEEP ? "sueño" : got == MODE_FALL ? "caídas" : "?",
+       ok ? "" : " — no coincide con el pedido");
+  if (mode == MODE_FALL) logf("[radar] caídas: altura %d cm, sensibilidad %d", cfg.installHeight, cfg.fallSens);
+  eventAdd("sis", String("Radar en modo ") + name + (ok ? "" : " (sin confirmar)"));
+  return ok;
+}
+
+// Modo que toca ahora: sueño de noche (y hasta que termine la noche en curso), caídas de día.
+static uint8_t wantedMode() {
+  if (!cfg.fallEnabled || !timeValid()) return MODE_SLEEP;
+  if (isNight() || night.active || state == ASLEEP) return MODE_SLEEP;
+  return MODE_FALL;
+}
+
 // Arranque del C1001 con la librería (bloqueante: esperas de 10 s) y después lectura sin bloquear.
 static void radarTask(void *) {
   for (;;) {
@@ -160,22 +233,20 @@ static void radarTask(void *) {
     int rx = PIN_PAIRS[i][0], tx = PIN_PAIRS[i][1];
     Serial1.end();
     Serial1.begin(115200, SERIAL_8N1, rx, tx);
-    if (radar.begin() != 0 || radar.configWorkMode(radar.eSleepMode) != 0) {
-      logf("[radar] responde pero no se pudo configurar el modo sueño. Reintento.");
+    radarLink.begin(&Serial1);
+    if (radar.begin() != 0) {
+      logf("[radar] responde pero no arrancó. Reintento.");
       continue;
     }
-    // Como en el ejemplo oficial de DFRobot: reiniciar el módulo tras configurarlo, o el seguimiento del sueño
-    // puede no funcionar. Tarda ~10 s.
-    logf("[radar] reiniciando el módulo para aplicar el modo sueño...");
-    if (radar.sensorRet() != 0) logf("[radar] el reinicio del módulo no respondió.");
-    logf("[radar] modo de trabajo: %u (2 = sueño)", radar.getWorkMode());
+    // radar.begin() espera 10 s: para entonces suele haber hora. Sin hora, modo sueño (luego se ajusta).
+    applyRadarMode(wantedMode());
     radarOk = true;
-    logf("[radar] C1001 listo en modo sueño%s.", rx == D2 ? " (cables TX/RX cruzados)" : "");
+    logf("[radar] C1001 listo%s.", rx == D2 ? " (cables TX/RX cruzados)" : "");
     break;
   }
 
-  // A partir de aquí ya no se usa la librería: se escuchan los avisos del radar sin bloquear (RadarLink.h).
-  radarLink.begin(&Serial1);
+  // A partir de aquí se escuchan los avisos del radar sin bloquear (RadarLink.h); la librería solo se usa
+  // para cambiar de modo.
   radarLink.onChange = [](const char *what, int value, bool report) {
     logf("[radar] %s=%d (%s)", what, value, report ? "aviso" : "consulta");
   };
@@ -192,28 +263,66 @@ static void radarTask(void *) {
   // Tras despertarte por movimiento, el radar suele seguir diciendo "dormido" un rato. Hasta que deje de
   // decirlo, su dato de sueño no cuenta para volver a dormir (si no, despierto <-> dormido en bucle).
   bool radarSleepTrusted = true;
+  // Cama: valor estable (con 20 s de margen) y el que se está viendo ahora
+  bool bedStable = false, bedRaw = false;
+  uint32_t bedRawSince = 0;
+  bool bedLeftWhileAsleep = false;
+  // Marcar la cama
+  uint32_t markUntil = 0, markLastPos = 0, markN = 0;
+  int32_t markSx = 0, markSy = 0;
+  // Caídas
+  uint8_t lastFall = 0, lastStill = 0;
+  uint32_t lastModeCheck = 0;
 
   for (;;) {
     uint32_t now = millis();
     radarLink.poll();
 
+    // ---- Modo del radar ----
+    if (now - lastModeCheck > 5000 && !simActive()) {
+      lastModeCheck = now;
+      uint8_t want = wantedMode();
+      if (want != radarMode || radarReconfig) {
+        radarReconfig = false;
+        if (radarMode == MODE_SLEEP && want == MODE_FALL) {  // antes de salir, pedir las estadísticas de la noche
+          radarLink.query(0x84, 0x8F);
+          uint32_t t = millis();
+          while (millis() - t < 1500) radarLink.poll(), vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        applyRadarMode(want);
+        now = millis();
+        lastPresence = now;  // no dar la habitación por vacía por el rato sin datos
+        lastActive = lastActive ? lastActive : now;
+      }
+    }
+
     // Consultas de respaldo, una cada vez para no saturar al radar:
     //  - presencia/movimiento cada 3 s (normalmente ya llegan por aviso)
-    //  - sueño, cama, distancia, intensidad y respiración en rotación, una cada 2 s
+    //  - el resto en rotación, una cada 2 s (según el modo)
     if (now - lastQuickQuery > 3000) {
       lastQuickQuery = now;
       radarLink.query(0x80, 0x81);
       radarLink.query(0x80, 0x82);
     } else if (now - lastSlowQuery > 2000) {
       lastSlowQuery = now;
-      static const uint8_t q[][2] = {{0x84, 0x82}, {0x84, 0x81}, {0x80, 0x84}, {0x80, 0x83}, {0x81, 0x82}};
-      radarLink.query(q[slowStep][0], q[slowStep][1]);
-      slowStep = (slowStep + 1) % 5;
+      static const uint8_t qSleep[][2] = {{0x84, 0x82}, {0x84, 0x81}, {0x80, 0x84}, {0x80, 0x83}, {0x81, 0x82},
+                                          {0x85, 0x82}, {0x81, 0x81}, {0x80, 0x85}};
+      static const uint8_t qFall[][2] = {{0x83, 0x81}, {0x80, 0x83}, {0x83, 0x85}};
+      if (radarMode == MODE_FALL) {
+        slowStep %= 3;
+        radarLink.query(qFall[slowStep][0], qFall[slowStep][1]);
+        slowStep = (slowStep + 1) % 3;
+      } else {
+        slowStep %= 8;
+        radarLink.query(qSleep[slowStep][0], qSleep[slowStep][1]);
+        slowStep = (slowStep + 1) % 8;
+      }
     }
 
     // Lo que ve el radar ahora mismo
-    bool active = radarLink.v.movement == 2 || (radarLink.v.presence == 1 && radarLink.v.moveLevel >= ACTIVE_LEVEL);
-    bool seen = radarLink.v.presence == 1 || active;
+    const RadarValues &v = radarLink.v;
+    bool active = v.movement == 2 || (v.presence == 1 && v.moveLevel >= ACTIVE_LEVEL);
+    bool seen = v.presence == 1 || active;
     if (active) {
       lastActive = now;
       activeThisSec = true;
@@ -240,7 +349,7 @@ static void radarTask(void *) {
     bool gone = !seen && ((movedBeforeLoss && now - lastPresence > EMPTY_HOLD_MS) || now - lastPresence > STILL_MAX_MS);
 
     // Sueño: el dato del propio radar (si lo da) o, de noche, mucho rato sin moverse
-    uint8_t sl = seen ? radarLink.v.sleep : 3;
+    uint8_t sl = seen && radarMode == MODE_SLEEP ? v.sleep : 3;
     bool radarSleeping = sl == 0 || sl == 1;
     bool radarAwake = sl == 2;
     if (!radarSleeping) radarSleepTrusted = true;
@@ -248,22 +357,84 @@ static void radarTask(void *) {
     awakeSince = radarAwake ? (awakeSince ? awakeSince : now) : 0;
     bool quietLong = now - lastActive > QUIET_SLEEP_MS && now - stateSince > QUIET_SLEEP_MS;
 
-    lastRaw.presencia = radarLink.v.presence;
-    lastRaw.movimiento = radarLink.v.movement;
-    lastRaw.rango = radarLink.v.moveLevel;
-    lastRaw.distancia = radarLink.v.distance;
-    lastRaw.sueno = radarLink.v.sleep;
-    lastRaw.enCama = radarLink.v.inBed;
-    lastRaw.resp = radarLink.v.breath;
+    // ---- Cama: dato del radar o posición dentro de la zona marcada ----
+    bool posFresh = v.posMs && now - v.posMs < POS_FRESH_MS;
+    bool inZone = cfg.bedSet && posFresh && v.presence &&
+                  hypotf(v.posX - cfg.bedX, v.posY - cfg.bedY) <= cfg.bedR;
+    bool bedNow = state != EMPTY && ((radarMode == MODE_SLEEP && v.inBed == 1) || inZone);
+    inZoneNow = inZone;
+    if (bedNow != bedRaw) bedRaw = bedNow, bedRawSince = now;
+    if (bedRaw != bedStable && now - bedRawSince > BED_DEBOUNCE_MS && !radarSwitching) {
+      bedStable = bedRaw;
+      inBedNow = bedStable;
+      bedSensor.setOccupancy(bedStable);
+      const char *t = bedStable ? "Se acostó" : "Se levantó";
+      logf("[cama] %s (radar en la cama=%u, en la zona=%s)", t, v.inBed, inZone ? "sí" : "no");
+      eventAdd("hab", t);
+      hookFire(bedStable ? "acostarse" : "levantarse", t);
+      if (!bedStable && state == ASLEEP) bedLeftWhileAsleep = true;
+    }
+
+    // ---- Marcar la cama: media de las posiciones durante 20 s ----
+    if (bedMarkRequested) {
+      bedMarkRequested = false;
+      markUntil = now + BED_MARK_MS, markN = 0, markSx = 0, markSy = 0, markLastPos = 0;
+      logf("[cama] marcando la zona: quédate acostado 20 s...");
+    }
+    if (markUntil) {
+      if (v.posMs && v.posMs != markLastPos) {
+        markLastPos = v.posMs;
+        markSx += v.posX, markSy += v.posY, markN++;
+      }
+      if ((int32_t)(now - markUntil) > 0) {
+        markUntil = 0;
+        if (markN >= 3) {
+          cfg.bedX = markSx / (int32_t)markN, cfg.bedY = markSy / (int32_t)markN, cfg.bedSet = true;
+          cfg.save();
+          logf("[cama] zona guardada: x=%d y=%d cm, radio %d cm (%u posiciones)", cfg.bedX, cfg.bedY, cfg.bedR, markN);
+          eventAdd("sis", "Zona de la cama guardada (x " + String(cfg.bedX) + ", y " + String(cfg.bedY) + " cm)");
+        } else {
+          logf("[cama] no llegaron posiciones del radar (%u). ¿Está en modo sueño y te ve?", markN);
+          eventAdd("sis", "No se pudo marcar la cama: el radar no dio la posición");
+        }
+      }
+    }
+
+    // ---- Caídas ----
+    if (v.fall != lastFall) {
+      lastFall = v.fall;
+      fallSensor.setContact(!v.fall);
+      if (v.fall) {
+        logf("[caída] ¡el radar detecta una posible caída!");
+        eventAdd("cai", "Posible caída detectada");
+        hookFire("caida", "SPYS: posible caída detectada en la habitación");
+      } else {
+        logf("[caída] fin del aviso de caída");
+      }
+    }
+    if (v.stillAlarm != lastStill) {
+      lastStill = v.stillAlarm;
+      if (v.stillAlarm) logf("[caída] el radar avisa de alguien quieto demasiado tiempo");
+    }
+
+    lastRaw.presencia = v.presence;
+    lastRaw.movimiento = v.movement;
+    lastRaw.rango = v.moveLevel;
+    lastRaw.distancia = v.distance;
+    lastRaw.sueno = v.sleep;
+    lastRaw.enCama = v.inBed;
+    lastRaw.resp = v.breath;
     if (now - lastRawPrint > 5000) {
       lastRawPrint = now;
-      Serial.printf("[raw] presencia=%u movimiento=%u rango=%u distancia=%ucm sueño=%u enCama=%u resp=%u activo=%u/60\r\n",
-                    lastRaw.presencia, lastRaw.movimiento, lastRaw.rango, lastRaw.distancia, lastRaw.sueno,
-                    lastRaw.enCama, lastRaw.resp, activeCount);
+      Serial.printf("[raw] modo=%u presencia=%u movimiento=%u rango=%u distancia=%ucm sueño=%u enCama=%u resp=%u pulso=%u pos=%d,%d activo=%u/60\r\n",
+                    radarMode, v.presence, v.movement, v.moveLevel, v.distance, v.sleep, v.inBed, v.breath, v.heart,
+                    v.posX, v.posY, activeCount);
     }
 
     if (simActive()) {
       wasSim = true;
+    } else if (radarSwitching) {
+      // sin datos mientras cambia de modo
     } else {
       if (wasSim) {  // fin de la simulación: reiniciar contadores para no arrastrar datos viejos
         wasSim = false;
@@ -275,6 +446,7 @@ static void radarTask(void *) {
         eventAdd("sis", "Fin de la simulación");
       }
       State cur = state, next = cur;
+      const char *wakeWhy = "";
       switch (cur) {
         case EMPTY:
           if (seen) next = AWAKE;  // al entrar se enciende al momento
@@ -287,20 +459,31 @@ static void radarTask(void *) {
           break;
         case ASLEEP:
           if (gone) next = EMPTY;
-          else if (activeCount >= WAKE_ACTIVE_SECS) next = AWAKE;  // movimiento sostenido, no una vuelta en la cama
-          else if (awakeSince && now - awakeSince > WAKE_CONFIRM_MS && now - stateSince > WAKE_CONFIRM_MS) next = AWAKE;
+          else if (activeCount >= WAKE_ACTIVE_SECS) next = AWAKE, wakeWhy = "movimiento sostenido";
+          else if (awakeSince && now - awakeSince > WAKE_CONFIRM_MS && now - stateSince > WAKE_CONFIRM_MS)
+            next = AWAKE, wakeWhy = "el radar dice despierto";
+          else if (bedLeftWhileAsleep && seen) next = AWAKE, wakeWhy = "se levantó de la cama";
           break;
       }
+      bedLeftWhileAsleep = false;
       if (next != cur) {
         if (cur == ASLEEP && next == AWAKE && radarSleeping) {
           radarSleepTrusted = false;
-          logf("[estado] despierto por movimiento aunque el radar aún dice sueño=%u; se ignora hasta que cambie", sl);
+          logf("[estado] despierto aunque el radar aún dice sueño=%u; se ignora hasta que cambie", sl);
         }
+        if (*wakeWhy) logf("[estado] despierto por: %s", wakeWhy);
         state = next;
         stateSince = now;
         if (next == ASLEEP) logf("[estado] dormido por %s", sleepSince && now - sleepSince > SLEEP_CONFIRM_MS ? "el radar" : "10 min sin moverse de noche");
         publish(cur, next, "");
       }
+    }
+
+    // ---- Resumen de la noche ----
+    if (!simActive() && night.tick(state == ASLEEP, isNight(), bedStable, v, now)) {
+      logf("[noche] %s", night.summary().c_str());
+      eventAdd("sue", night.summary());
+      hookFire("resumen", night.summary());
     }
 
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -424,7 +607,7 @@ static void handleStatus() {
   if (!auth()) return;
   int32_t left = simActive() ? (int32_t)(simUntil - millis()) / 1000 : 0;
   String s;
-  s.reserve(700);
+  s.reserve(1400);
   s += "{\"state\":\"" + String(stateName(state)) + "\"";
   s += ",\"sim\":{\"active\":" + String(simActive() ? "true" : "false") + ",\"left\":" + String(left) +
        ",\"night\":" + String(simNight ? "true" : "false") + "}";
@@ -434,13 +617,29 @@ static void handleStatus() {
        ",\"sueno\":" + String(lastRaw.sueno) + ",\"enCama\":" + String(lastRaw.enCama) +
        ",\"resp\":" + String(lastRaw.resp) + "},\"link\":{\"avisos\":" + String(radarLink.v.reports) + ",\"respuestas\":" + String(radarLink.v.replies) +
        ",\"msDesdeUltima\":" + String(millis() - radarLink.v.lastFrameMs) + "}}";
+  {
+    const RadarValues &v = radarLink.v;
+    uint32_t n = millis();
+    auto age = [&](uint32_t ms) { return ms ? String((n - ms) / 1000) : String("null"); };
+    s += ",\"mode\":\"" + String(radarSwitching ? "cambiando" : radarMode == MODE_FALL ? "caidas" : radarMode == MODE_SLEEP ? "sueno" : "?") + "\"";
+    s += ",\"vital\":{\"pulso\":" + String(v.heart) + ",\"pulsoEdad\":" + age(v.heartMs) + ",\"resp\":" + String(v.breath) +
+         ",\"respEdad\":" + age(v.breathMs) + ",\"respEstado\":" + String(v.breathState) + "}";
+    s += ",\"pos\":{\"x\":" + String(v.posX) + ",\"y\":" + String(v.posY) + ",\"z\":" + String(v.posZ) + ",\"edad\":" + age(v.posMs) + "}";
+    s += ",\"bed\":{\"now\":" + String(inBedNow ? "true" : "false") + ",\"zone\":" + String(inZoneNow ? "true" : "false") +
+         ",\"set\":" + String(cfg.bedSet ? "true" : "false") + ",\"x\":" + String(cfg.bedX) + ",\"y\":" + String(cfg.bedY) +
+         ",\"r\":" + String(cfg.bedR) + "}";
+    s += ",\"fall\":{\"now\":" + String(v.fall ? "true" : "false") + ",\"still\":" + String(v.stillAlarm ? "true" : "false") + "}";
+    s += ",\"night\":" + night.liveJson(n);
+  }
   s += ",\"matter\":{\"commissioned\":" + String(Matter.isDeviceCommissioned() ? "true" : "false") +
        ",\"online\":" + String(Matter.isOnline() ? "true" : "false") + "}";
-  s += ",\"clock\":\"" + clockText() + "\",\"night\":" + String(isNight() ? "true" : "false");
+  s += ",\"clock\":\"" + clockText() + "\",\"isNight\":" + String(isNight() ? "true" : "false");
   s += ",\"tv\":{\"ip\":\"" + cfg.tvIp + "\",\"paired\":" + String(tvRecamara.paired() ? "true" : "false") + "}";
   s += ",\"cfg\":{\"tvEnabled\":" + String(cfg.tvEnabled ? "true" : "false") + ",\"tvIp\":\"" + cfg.tvIp +
        "\",\"nightStart\":\"" + hhmm(cfg.nightStart) + "\",\"nightEnd\":\"" + hhmm(cfg.nightEnd) +
-       "\",\"hasPassword\":" + String(cfg.password.length() ? "true" : "false") + "}";
+       "\",\"hasPassword\":" + String(cfg.password.length() ? "true" : "false") +
+       ",\"fallEnabled\":" + String(cfg.fallEnabled ? "true" : "false") + ",\"installHeight\":" + String(cfg.installHeight) +
+       ",\"fallSens\":" + String(cfg.fallSens) + ",\"bedR\":" + String(cfg.bedR) + "}";
   s += ",\"ip\":\"" + localIp() + "\",\"rssi\":" + String(wifiRssi()) + ",\"uptime\":" + String(millis() / 1000);
   s += ",\"version\":\"" + String(FW_VERSION) + "\"}";
   sendJson(s);
@@ -492,12 +691,23 @@ static void handleConfigPost() {
     if (v < 0) return web.send(400, "text/plain", "hora de fin no válida");
     n.nightEnd = v;
   }
+  if (web.hasArg("fallEnabled")) n.fallEnabled = web.arg("fallEnabled") == "1";
+  if (web.hasArg("installHeight")) {
+    int h = web.arg("installHeight").toInt();
+    if (h < 50 || h > 300) return web.send(400, "text/plain", "altura del radar entre 50 y 300 cm");
+    n.installHeight = h;
+  }
+  if (web.hasArg("fallSens")) n.fallSens = constrain(web.arg("fallSens").toInt(), 0, 3);
+  if (web.hasArg("bedR")) n.bedR = constrain(web.arg("bedR").toInt(), 20, 200);
+  bool fallChanged = n.fallEnabled != cfg.fallEnabled || n.installHeight != cfg.installHeight || n.fallSens != cfg.fallSens;
   if (web.arg("passClear") == "1") n.password = "";
   else if (web.arg("pass").length()) n.password = web.arg("pass");
   cfg = n;
   cfg.save();
+  if (fallChanged && radarMode == MODE_FALL) radarReconfig = true;
   eventAdd("sis", String("Ajustes cambiados: TV ") + (cfg.tvEnabled ? "activado" : "desactivado") + ", IP " + cfg.tvIp +
-                      ", horario " + hhmm(cfg.nightStart) + "-" + hhmm(cfg.nightEnd));
+                      ", horario " + hhmm(cfg.nightStart) + "-" + hhmm(cfg.nightEnd) + ", caídas de día " +
+                      (cfg.fallEnabled ? "sí (" + String(cfg.installHeight) + " cm, sensibilidad " + cfg.fallSens + ")" : String("no")));
   logf("[ajustes] TV %s, IP %s, horario %s-%s%s", cfg.tvEnabled ? "activado" : "desactivado", cfg.tvIp.c_str(),
        hhmm(cfg.nightStart).c_str(), hhmm(cfg.nightEnd).c_str(), cfg.password.length() ? ", con contraseña" : "");
   web.send(200, "text/plain", "ok");
@@ -568,6 +778,49 @@ static void setupWeb() {
   web.on("/api/tv/check", HTTP_POST, [] {
     if (!auth()) return;
     tvCheckRequested = true;
+    web.send(200, "text/plain", "ok");
+  });
+  web.on("/api/bed/mark", HTTP_POST, [] {
+    if (!auth()) return;
+    bedMarkRequested = true;
+    web.send(200, "text/plain", "ok");
+  });
+  web.on("/api/bed/clear", HTTP_POST, [] {
+    if (!auth()) return;
+    cfg.bedSet = false;
+    cfg.save();
+    eventAdd("sis", "Zona de la cama borrada");
+    web.send(200, "text/plain", "ok");
+  });
+  web.on("/api/hooks", HTTP_GET, [] {
+    if (!auth()) return;
+    String s = "{\"json\":" + String(cfg.hookJson ? "true" : "false") + ",\"hooks\":{";
+    for (int i = 0; i < HOOK_COUNT; i++) s += String(i ? "," : "") + "\"" + HOOK_EVENTS[i] + "\":\"" + jsonEsc(cfg.hooks[i]) + "\"";
+    sendJson(s + "}}");
+  });
+  web.on("/api/hooks", HTTP_POST, [] {
+    if (!auth()) return;
+    for (int i = 0; i < HOOK_COUNT; i++) {
+      String u = web.arg(HOOK_EVENTS[i]);
+      u.trim();
+      if (u.length() && !u.startsWith("http://") && !u.startsWith("https://"))
+        return web.send(400, "text/plain", String("La URL de \"") + HOOK_EVENTS[i] + "\" debe empezar por http:// o https://");
+      cfg.hooks[i] = u;
+    }
+    cfg.hookJson = web.arg("json") != "0";
+    cfg.save();
+    int n = 0;
+    for (int i = 0; i < HOOK_COUNT; i++) n += cfg.hooks[i].length() > 0;
+    eventAdd("sis", "Webhooks guardados (" + String(n) + " activos)");
+    web.send(200, "text/plain", "ok");
+  });
+  web.on("/api/hooks/test", HTTP_POST, [] {
+    if (!auth()) return;
+    String ev = web.arg("ev");
+    int i = hookIndex(ev);
+    if (i < 0) return web.send(400, "text/plain", "evento desconocido");
+    if (!cfg.hooks[i].length()) return web.send(400, "text/plain", "ese evento no tiene URL");
+    hookFire(ev.c_str(), "Prueba de SPYS (" + ev + ")");
     web.send(200, "text/plain", "ok");
   });
   web.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
@@ -642,7 +895,10 @@ void setup() {
 
   roomSensor.begin(false);
   sleepSensor.begin(false);
+  bedSensor.begin(false);  // endpoints nuevos al final: los de antes conservan su número en HomeKit
+  fallSensor.begin();
   Matter.begin();
+  fallSensor.setContact(true);  // cerrado = sin caída
 
   // Nombre en la red (lo que muestra el router en su lista de dispositivos). Antes de que arranque el DHCP.
   if (esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")) {
@@ -659,6 +915,7 @@ void setup() {
 
   configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
   setupWeb();
+  hooksBegin();
 
   xTaskCreatePinnedToCore(radarTask, "radar", 6144, nullptr, 1, nullptr, 1);
   xTaskCreatePinnedToCore(tvTask, "tv", 8192, nullptr, 1, nullptr, 1);
