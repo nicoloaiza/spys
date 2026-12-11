@@ -21,7 +21,7 @@ struct Config {
   int nightEnd = 7 * 60;            // 07:00. Si inicio == fin, cuenta como "todo el día"
   String password;                  // vacío = la web no pide contraseña
   // Modo caídas de día (fuera del horario nocturno); de noche, modo sueño
-  bool fallEnabled = true;
+  bool fallEnabled = false;         // con el radar en la pared, el modo caídas no detecta bien las salidas
   int installHeight = 120;          // cm del radar sobre el suelo
   int fallSens = 2;                 // sensibilidad 0..3
   // Zona de la cama (posición que da el radar en modo sueño)
