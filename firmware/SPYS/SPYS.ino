@@ -291,8 +291,12 @@ static void radarTask(void *) {
         }
         applyRadarMode(want);
         now = millis();
-        lastPresence = now;  // no dar la habitación por vacía por el rato sin datos
-        lastActive = lastActive ? lastActive : now;
+        // Empezar de cero tras el cambio: si el radar no ve a nadie en 30 s, la habitación queda vacía
+        // (si no, "te perdió estando quieto" la dejaba ocupada hasta 3 h).
+        lastPresence = now;
+        radarSeen = false;
+        movedBeforeLoss = true;
+        lossLogged = false;
       }
     }
 
